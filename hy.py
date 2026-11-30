@@ -26,7 +26,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 MANAGER_URL = "https://raw.githubusercontent.com/demonyxp/hy"
 REPO = "HyNetworks/hysteria"
 ETC = Path("/etc/hy")
@@ -44,6 +44,97 @@ SUB_SERVICE = "hy-subscription.service"
 VLESS_SERVICE = "hy-vless.service"
 # 固定跨客户端验证过的官方稳定版。
 VLESS_CORE_VERSION = "v1.14.4"
+
+LOG_NAMESPACE = "demonyxp-hy"
+LOG_SERVICES = (SERVICE, VLESS_SERVICE, SUB_SERVICE, TRAFFIC_SERVICE, "hy-cert-sync.service", "hy-web.service")
+
+
+def log_policy_files(services):
+    config = f"""# {MARKER}
+[Journal]
+Storage=persistent
+SystemMaxUse=50M
+SystemMaxFileSize=5M
+SystemKeepFree=100M
+RuntimeMaxUse=5M
+RuntimeMaxFileSize=1M
+MaxRetentionSec=7day
+Compress=yes
+ForwardToSyslog=no
+ForwardToKMsg=no
+ForwardToConsole=no
+ForwardToWall=no
+"""
+    files = {UNIT_DIR.parent / f"journald@{LOG_NAMESPACE}.conf.d/60-hy.conf": config}
+    for service in services:
+        if service not in LOG_SERVICES:
+            raise ValueError("日志策略只能应用于 HY 服务。")
+        unit = UNIT_DIR / service
+        if not unit.is_file() or MARKER not in unit.read_text():
+            raise ValueError(f"服务归属不符：{service}")
+        files[UNIT_DIR / (service + ".d") / "60-hy-logs.conf"] = (
+            f"# {MARKER}\n[Service]\nLogNamespace={LOG_NAMESPACE}\nStandardOutput=journal\nStandardError=journal\n")
+    # 先检查全部路径，再写文件；不覆盖其他程序或用户管理的同名配置。
+    for path in files:
+        if path.is_symlink() or path.parent.is_symlink() or (path.exists() and MARKER not in path.read_text()):
+            raise ValueError(f"日志配置归属不明：{path}")
+    return files
+
+
+def prepare_logs(services):
+    for path, content in log_policy_files(services).items():
+        if not path.exists() or path.read_text() != content:
+            atomic_write(path, content, 0o644)
+
+
+def remove_log_dropin(service):
+    path = UNIT_DIR / (service + ".d") / "60-hy-logs.conf"
+    if path.is_file() and not path.is_symlink() and MARKER in path.read_text():
+        path.unlink()
+        if not any(path.parent.iterdir()):
+            path.parent.rmdir()
+
+
+def logs_setup():
+    load_state()
+    services = [name for name in LOG_SERVICES if (UNIT_DIR / name).exists()]
+    files = log_policy_files(services)
+    previous = {p: p.read_bytes() if p.exists() else None for p in files}
+    # 旧服务必须重新打开日志输出；仅重启运行中的常驻服务，不启动已停止的节点。
+    restart = [name for name in services if name not in (TRAFFIC_SERVICE, "hy-cert-sync.service")
+               and output(["systemctl", "show", name, "-p", "LogNamespace", "--value"]) != LOG_NAMESPACE
+               and subprocess.run(["systemctl", "is-active", "--quiet", name],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0]
+    attempted = []
+    try:
+        prepare_logs(services)
+        run(["systemctl", "daemon-reload"])
+        config_path = next(iter(files))
+        if previous[config_path] is not None and previous[config_path] != files[config_path].encode():
+            run(["systemctl", "try-restart", f"systemd-journald@{LOG_NAMESPACE}.service"])
+        run(["systemctl", "start", f"systemd-journald@{LOG_NAMESPACE}.service"])
+        for name in restart:
+            attempted.append(name)
+            run(["systemctl", "restart", name])
+            time.sleep(0.5)
+            run(["systemctl", "is-active", "--quiet", name])
+    except Exception:
+        for path, data in previous.items():
+            if data is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_write(path, data, 0o644)
+        run(["systemctl", "daemon-reload"])
+        for name in attempted:
+            run(["systemctl", "restart", name])
+        raise
+    print("HY 日志已独立管理：总容量目标 50 MiB，自动轮转旧日志，最多保留 7 天。")
+    print("仅影响 HY；旧版已写入系统公共 journal 的历史日志仍由系统原策略管理。")
+
+
+def show_logs(service):
+    # 加号同时读取升级前的默认日志和升级后的独立日志。
+    run(["journalctl", f"--namespace=+{LOG_NAMESPACE}", "-u", service, "-n", "60", "--no-pager"])
 
 
 def vless_binary():
@@ -212,6 +303,7 @@ def vless_commit(state, v, candidate=None):
         atomic_write(ETC / "vless.json", json_text(vless_config(v)), 0o640, group_id())
         atomic_write(STATE, json_text(new))
         atomic_write(unit, vless_unit(), 0o644)
+        prepare_logs([VLESS_SERVICE])
         run(["systemctl", "daemon-reload"])
         firewall_apply({**new, "port": v["port"]}, protocol="tcp")
         if new.get("traffic", {}).get("enabled"):
@@ -383,6 +475,7 @@ def vless_remove(confirm=True):
         if state.get("publication"):
             publish_files(state)
         raise
+    remove_log_dropin(VLESS_SERVICE)
     print("VLESS 已移除，HY2 仍保留。")
 
 
@@ -998,6 +1091,7 @@ def install():
     write_config(state)
     for name, content in units().items():
         atomic_write(UNIT_DIR / name, content, 0o644)
+    prepare_logs([name for name in units() if name.endswith(".service")])
     run(["systemctl", "daemon-reload"])
     try:
         restart_checked()
@@ -1256,6 +1350,7 @@ def activate_http_subscription(state):
     try:
         write_http_subscription(state)
         atomic_write(unit, units()[SUB_SERVICE], 0o644)
+        prepare_logs([SUB_SERVICE])
         run(["systemctl", "daemon-reload"])
         run(["systemctl", "restart", SUB_SERVICE])
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -1271,7 +1366,7 @@ def activate_http_subscription(state):
                 last_error = exc
                 time.sleep(0.25)
         if last_error:
-            raise ValueError("订阅服务启动失败，请查看 journalctl -u hy-subscription。") from last_error
+            raise ValueError("订阅服务启动失败，请查看 journalctl --namespace=+demonyxp-hy -u hy-subscription。") from last_error
         run(["systemctl", "is-active", "--quiet", SUB_SERVICE])
         firewall_apply({**state, "port": state["publication"]["port"]}, protocol="tcp")
         run(["systemctl", "enable", SUB_SERVICE])
@@ -1485,6 +1580,7 @@ def save_traffic(state, config):
         apply_traffic(new)
         atomic_write(STATE, json_text(new))
         atomic_write(unit, units()[TRAFFIC_SERVICE], 0o644)
+        prepare_logs([TRAFFIC_SERVICE])
         run(["systemctl", "daemon-reload"])
         run(["systemctl", "enable", TRAFFIC_SERVICE] if config["enabled"] else
             ["systemctl", "disable", "--now", TRAFFIC_SERVICE])
@@ -1865,6 +1961,7 @@ def uninstall():
         run(["systemctl", "disable", "--now", VLESS_SERVICE])
     subprocess.run(["systemctl", "stop", "hy-cert-sync.service"], check=False)
     for name in (*units(), VLESS_SERVICE):
+        remove_log_dropin(name)
         path = UNIT_DIR / name
         if path.exists() and MARKER in path.read_text():
             path.unlink()
@@ -1880,7 +1977,7 @@ def uninstall():
 
 def main():
     parser = argparse.ArgumentParser(description="HY：中文 HY2 / VLESS 管理工具")
-    parser.add_argument("command", nargs="?", default="menu", choices=["menu", "install", "configure", "update", "self-update", "status", "firewall", "enable", "disable", "export", "publish", "unpublish", "sync-cert", "doctor", "logs", "start", "stop", "restart", "backup", "uninstall", "monitor", "limit", "unlimit", "limits", "monitor-off", "traffic-apply", "serve-subscription", "web-install", "web-status", "web-password", "web-uninstall", "vless-install", "vless-configure", "vless-update", "vless-remove", "vless-start", "vless-stop", "vless-restart", "vless-enable", "vless-disable", "vless-status", "vless-logs"])
+    parser.add_argument("command", nargs="?", default="menu", choices=["menu", "install", "configure", "update", "self-update", "status", "firewall", "enable", "disable", "export", "publish", "unpublish", "sync-cert", "doctor", "logs", "logs-setup", "start", "stop", "restart", "backup", "uninstall", "monitor", "limit", "unlimit", "limits", "monitor-off", "traffic-apply", "serve-subscription", "web-install", "web-status", "web-password", "web-uninstall", "vless-install", "vless-configure", "vless-update", "vless-remove", "vless-start", "vless-stop", "vless-restart", "vless-enable", "vless-disable", "vless-status", "vless-logs"])
     parser.add_argument("ip", nargs="?", help="需要限速的客户端公网 IP")
     parser.add_argument("--upload", type=rate_mbps, help="客户端上传上限 Mbps，0 不限")
     parser.add_argument("--download", type=rate_mbps, help="客户端下载上限 Mbps，0 不限")
@@ -1911,7 +2008,7 @@ def main():
                "disable": lambda: autostart(False), "export-client": export_client,
                "export": lambda: export_files(load_state()), "publish": publish, "unpublish": unpublish,
                "sync-cert": lambda: sync_certificate(load_state()), "doctor": doctor,
-               "logs": lambda: run(["journalctl", "-u", SERVICE, "-n", "60", "--no-pager"]),
+               "logs": lambda: show_logs(SERVICE), "logs-setup": logs_setup,
                "start": start, "restart": restart_checked,
                "stop": lambda: run(["systemctl", "stop", SERVICE]), "backup": lambda: (load_state(), backup()),
                "uninstall": uninstall, "limit": lambda: set_limit(args.ip, args.upload, args.download),
@@ -1924,7 +2021,7 @@ def main():
                "vless-install": lambda: vless_install(args.vless_port, args.reality_target, args.reality_sni, args.vless_server, args.yes),
                "vless-configure": lambda: vless_install(args.vless_port, args.reality_target, args.reality_sni, args.vless_server, args.yes, True),
                "vless-update": vless_update, "vless-remove": vless_remove,
-               "vless-logs": lambda: run(["journalctl", "-u", VLESS_SERVICE, "-n", "50", "--no-pager"])}
+               "vless-logs": lambda: show_logs(VLESS_SERVICE)}
     for action in ("start", "stop", "restart", "enable", "disable", "status"):
         actions["vless-" + action] = lambda action=action: vless_control(action)
     def dispatch(command):
@@ -1945,7 +2042,7 @@ def main():
         ("连接与订阅", [("按客户端导入", "export-client"), ("查看全部导出", "export"), ("发布 / 刷新 IP 或 HTTPS 订阅", "publish"), ("撤销订阅", "unpublish")]),
         ("HY2 服务管理", [("启动并开启开机启动", "start"), ("停止（不改变开机启动）", "stop"), ("重启", "restart"), ("开启开机启动", "enable"), ("关闭开机启动（不停止服务）", "disable")]),
         ("监控与限速", [("客户端 IP 实时流量", "monitor"), ("设置 IP 上下行限速", "limit"), ("取消 IP 限速", "unlimit"), ("查看限速配置", "limits"), ("关闭监控和限速", "monitor-off")]),
-        ("更新与维护", [("更新管理脚本", "self-update"), ("更新 HY2 官方内核", "update"), ("诊断", "doctor"), ("查看日志", "logs"), ("备份配置", "backup"), ("卸载", "uninstall")]),
+        ("更新与维护", [("更新管理脚本", "self-update"), ("更新 HY2 官方内核", "update"), ("诊断", "doctor"), ("查看日志", "logs"), ("备份配置", "backup"), ("卸载", "uninstall"), ("启用 50MB 日志限制（旧服务会短暂重连）", "logs-setup")]),
         ("可视化面板（默认不安装）", [("安装 / 更新面板", "web-install"), ("查看面板状态", "web-status"), ("修改面板密码", "web-password"), ("只卸载面板", "web-uninstall")]),
         ("VLESS / REALITY（可选 TCP 备用）", [("安装 VLESS", "vless-install"), ("修改 VLESS 配置", "vless-configure"), ("启动", "vless-start"), ("停止", "vless-stop"), ("重启", "vless-restart"), ("查看状态", "vless-status"), ("更新 sing-box 内核", "vless-update"), ("只移除 VLESS", "vless-remove")])]
     while True:

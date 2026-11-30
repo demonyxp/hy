@@ -233,7 +233,7 @@ IPv6 地址自动加方括号。该服务只返回随机路径下的这些订阅
 
 ```bash
 systemctl status hy-subscription --no-pager
-journalctl -u hy-subscription -n 30 --no-pager
+journalctl --namespace=+demonyxp-hy -u hy-subscription -n 30 --no-pager
 ```
 
 修改节点配置后会刷新订阅内容，链接保持不变。升级管理脚本后可运行 `hy publish` 重新加载已发布的 IP 订阅服务。`hy stop` 只停止 VPN；要关闭 IP 订阅使用 `hy unpublish`。
@@ -331,8 +331,30 @@ hy monitor-off
 
 ```bash
 systemctl status hy-server hy-cert-sync.timer --no-pager
-journalctl -u hy-cert-sync.service -n 30 --no-pager
+journalctl --namespace=+demonyxp-hy -u hy-cert-sync.service -n 30 --no-pager
 ```
+
+## 日志容量限制（v0.7.1）
+
+新安装默认启用独立 HY 日志：HY2、VLESS、订阅、监控、证书同步和可选面板**共用 50 MiB 容量目标**，日志文件按 5 MiB 目标轮转，自动清理旧归档，最多保留 7 天。由 systemd journald 持续管理，无需定时运行清理命令。磁盘不可写时临时内存日志最多按 5 MiB 管理；活动文件、元数据和轮转粒度可能带来少量短时超额，这不是文件系统硬配额。
+
+旧服务器执行：
+
+```bash
+hy self-update
+hy logs-setup
+```
+
+`self-update` 仍只更新管理器；`logs-setup` 才迁移现有服务的日志输出，运行中的 HY2/VLESS/订阅/面板会短暂重启，请在方便重连时执行。已停止的节点保持停止，开机启动状态和节点凭据不变。重复执行不会再次重启已迁移的服务。
+
+```bash
+hy logs
+hy vless-logs
+journalctl --namespace=demonyxp-hy --disk-usage
+journalctl --namespace=+demonyxp-hy -u hy-subscription -n 30 --no-pager
+```
+
+配置在 `/etc/systemd/journald@demonyxp-hy.conf.d/60-hy.conf`，每个已安装的 HY 服务使用独立日志 drop-in。不会修改全局 journald 配置，也不会清理其他服务的日志。升级前已写入公共 journal 的旧日志仍由系统原策略管理，`hy logs` 会合并查看新旧日志。卸载时移除本工具的服务 drop-in，保留限额配置及已有有限日志供排障。50 MiB 限制不包含配置备份、Nginx 或其他应用日志。
 
 ## 失败处理与备份
 
@@ -398,3 +420,6 @@ v0.5.0 移除管理锁，并增加 IP HTTP 订阅。在 Ubuntu 24.04 与 Amazon 
 
 
 v0.7.0 增加可选 VLESS/REALITY。`tests/live_vless.py` 在 Ubuntu 24.04 和 Amazon Linux 2023 中验证实际 REALITY 握手、Mihomo/sing-box 代理请求、错误 UUID 拒绝、IPv4/IPv6、合并计数、失败内核回滚、独立启停和订阅地址保持不变。运行前需完成 `live_systemd.py`，并将官方 Linux sing-box v1.14.4、Mihomo v1.19.33 二进制分别放入 `/opt/test-clients/sing-box`、`/opt/test-clients/mihomo`；前者同时作为测试服务端。`tests/live_web.py` 验证面板双协议服务操作隔离。均仅允许在一次性测试容器运行。
+
+
+v0.7.1 的 `tests/live_logs.py` 在一次性 Ubuntu / Amazon Linux systemd 容器中验证默认日志隔离、旧服务迁移、停止与开机状态保持、重复执行，以及写入超过 140 MiB 测试消息后旧日志自动轮转并保持约 50 MiB。全局 journal 和其他服务日志保持不变。

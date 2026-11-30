@@ -153,6 +153,7 @@ WantedBy=multi-user.target
         hy.atomic_write(marker, hy.MARKER, 0o600)
         hy.atomic_write(CONFIG.parent / 'nginx.conf', nginx_config(config))
         hy.atomic_write(unit, unit_text, 0o644)
+        hy.prepare_logs([SERVICE])
         command(['systemctl', 'daemon-reload'])
         command(['systemctl', 'enable', '--now', SERVICE])
         command(['systemctl', 'restart', SERVICE])
@@ -217,6 +218,7 @@ def uninstall(confirm=True):
         raise ValueError('面板目录归属不符，拒绝删除。')
     command(['systemctl', 'disable', '--now', SERVICE])
     unit.unlink(missing_ok=True)
+    hy.remove_log_dropin(SERVICE)
     command(['systemctl', 'daemon-reload'])
     # 只删除已知文件，用户自己放入的文件保留。
     (target / 'index.html').unlink(missing_ok=True)
